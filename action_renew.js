@@ -339,7 +339,8 @@ async function attemptTurnstileCdp(page) {
 
     await page.addInitScript(INJECTED_SCRIPT);
     console.log('注入脚本已添加。');
-
+    
+    let hasFailed = false;
     for (let i = 0; i < users.length; i++) {
         const user = users[i];
         console.log(`\n=== 正在处理用户 ${i + 1}/${users.length} ===`); // 隐去具体邮箱 logging
@@ -437,7 +438,8 @@ async function attemptTurnstileCdp(page) {
                 await page.getByRole('link', { name: 'See' }).first().click();
             } catch (e) {
                 console.log('未找到 "See" 按钮。');
-                continue;
+                hasFailed = true; // 标记有失败
+                //continue;
             }
 
             // --- Renew 逻辑 ---
@@ -616,5 +618,5 @@ async function attemptTurnstileCdp(page) {
 
     console.log('完成。');
     await browser.close();
-    process.exit(0);
+    process.exit(renewSuccess ? 0 : 1);;
 })();
