@@ -28,8 +28,6 @@ async function sendTelegramMessage(message, imagePath = null) {
     // 2. 发送图片 (如果有)
     if (imagePath && fs.existsSync(imagePath)) {
         console.log('[Telegram] Sending photo...');
-        // 使用 curl 发送图片，避免引入额外的 multipart 依赖
-        // 注意：Windows 本地测试可能需要环境支持 curl，GitHub Actions (Ubuntu) 默认支持
         const cmd = `curl -s -X POST "https://api.telegram.org/bot${TG_BOT_TOKEN}/sendPhoto" -F chat_id="${TG_CHAT_ID}" -F photo="@${imagePath}"`;
         await new Promise(resolve => {
             exec(cmd, (err) => {
@@ -44,7 +42,7 @@ async function sendTelegramMessage(message, imagePath = null) {
 // 启用 stealth 插件
 chromium.use(stealth);
 
-// GitHub Actions 环境下的 Chrome 路径 (通常是 google-chrome)
+// GitHub Actions 环境下的 Chrome 路径
 const CHROME_PATH = process.env.CHROME_PATH || '/usr/bin/google-chrome';
 const DEBUG_PORT = 9222;
 
@@ -65,7 +63,7 @@ if (HTTP_PROXY) {
         };
         console.log(`[代理] 检测到配置: 服务器=${PROXY_CONFIG.server}, 认证=${PROXY_CONFIG.username ? '是' : '否'}`);
     } catch (e) {
-        console.error('[代理] TODO HTTP_PROXY 格式无效。期望格式: http://user:pass@host:port 或 http://host:port');
+        console.error('[代理] HTTP_PROXY 格式无效。期望格式: http://user:pass@host:port 或 http://host:port');
         process.exit(1);
     }
 }
@@ -157,7 +155,7 @@ async function checkProxy() {
 
 function checkPort(port) {
     return new Promise((resolve) => {
-        const req = http.get(`http://localhost:${port}/json/version`, (res) => {
+        const req = http.get(`http://localhost:${port}/json/version`, () => {
             resolve(true);
         });
         req.on('error', () => resolve(false));
@@ -178,21 +176,18 @@ async function launchChrome() {
         `--remote-debugging-port=${DEBUG_PORT}`,
         '--no-first-run',
         '--no-default-browser-check',
-        // '--headless=new', // (已被注释) 使用 xvfb-run 时不需要 headless 模式，这样可以模拟有头浏览器增加成功率
         '--disable-gpu',
         '--window-size=1280,720',
         '--no-sandbox',
         '--disable-setuid-sandbox',
-        '--user-data-dir=/tmp/chrome_user_data' // 必须指定用户数据目录，否则远程调试可能失败
+        '--user-data-dir=/tmp/chrome_user_data',
+        '--disable-dev-shm-usage'
     ];
 
     if (PROXY_CONFIG) {
         args.push(`--proxy-server=${PROXY_CONFIG.server}`);
         args.push('--proxy-bypass-list=<-loopback>');
     }
-    // 添加针对 Linux 环境的额外稳定性参数
-    args.push('--disable-dev-shm-usage'); // 避免共享内存不足
-
 
     const chrome = spawn(CHROME_PATH, args, {
         detached: true,
@@ -213,15 +208,11 @@ async function launchChrome() {
 }
 
 function getUsers() {
-    // 从环境变量读取 JSON 字符串
-    // GitHub Actions Secret: USERS_JSON = [{"username":..., "password":...}]
     try {
         if (process.env.USERS_JSON) {
             const parsed = JSON.parse(process.env.USERS_JSON);
             const users = Array.isArray(parsed) ? parsed : (parsed.users || []);
             
-            // --- GitHub 原生 Secret Masking ---
-            // 通知 GitHub Actions runner 将所有用户名和密码进行掩码，日志中一旦出现均自动替换为 ***
             users.forEach(u => {
                 if (u.username && u.username.length > 2) {
                     console.log(`::add-mask::${u.username}`);
@@ -254,12 +245,30 @@ async function attemptTurnstileCdp(page) {
                 const box = await iframeElement.boundingBox();
                 if (!box) continue;
 
-                const clickX = box.x + (box.width * data.xRatio);
-                const clickY = box.y + (box.height * data.yRatio);
+                // 加入轻微随机偏移，避免每次都点在绝对中心
+                const offsetX = (Math.random() - 0.5) * 6;
+                const offsetY = (Math.random() - 0.5) * 6;
+                const clickX = box.x + (box.width * data.xRatio) + offsetX;
+                const clickY = box.y + (box.height * data.yRatio) + offsetY;
 
                 console.log(`>> 计算点击坐标: (${clickX.toFixed(2)}, ${clickY.toFixed(2)})`);
 
                 const client = await page.context().newCDPSession(page);
+
+                // 模拟鼠标从附近移动过去
+                await client.send('Input.dispatchMouseEvent', {
+                    type: 'mouseMoved',
+                    x: clickX - 30 - Math.random() * 20,
+                    y: clickY - 20 - Math.random() * 20
+                });
+                await new Promise(r => setTimeout(r, 100 + Math.random() * 150));
+
+                await client.send('Input.dispatchMouseEvent', {
+                    type: 'mouseMoved',
+                    x: clickX,
+                    y: clickY
+                });
+                await new Promise(r => setTimeout(r, 80 + Math.random() * 120));
 
                 await client.send('Input.dispatchMouseEvent', {
                     type: 'mousePressed',
@@ -269,7 +278,7 @@ async function attemptTurnstileCdp(page) {
                     clickCount: 1
                 });
 
-                await new Promise(r => setTimeout(r, 50 + Math.random() * 100));
+                await new Promise(r => setTimeout(r, 60 + Math.random() * 100));
 
                 await client.send('Input.dispatchMouseEvent', {
                     type: 'mouseReleased',
@@ -339,272 +348,283 @@ async function attemptTurnstileCdp(page) {
 
     await page.addInitScript(INJECTED_SCRIPT);
     console.log('注入脚本已添加。');
-    
+
+    const photoDir = path.join(process.cwd(), 'screenshots');
+    if (!fs.existsSync(photoDir)) fs.mkdirSync(photoDir, { recursive: true });
+
     let hasFailed = false;
+
     for (let i = 0; i < users.length; i++) {
         const user = users[i];
-        console.log(`\n=== 正在处理用户 ${i + 1}/${users.length} ===`); // 隐去具体邮箱 logging
+        const safeUser = user.username.replace(/[^a-z0-9]/gi, '_');
+        console.log(`\n=== 正在处理用户 ${i + 1}/${users.length} ===`);
 
         try {
             if (page.isClosed()) {
                 page = await context.newPage();
-                // Context credentials apply
                 await page.addInitScript(INJECTED_SCRIPT);
             }
 
-            // --- 登录逻辑 (简略版，逻辑一致) ---
+            // 先确保登出并进入登录页
             if (page.url().includes('dashboard')) {
                 await page.goto('https://dashboard.katabump.com/auth/logout');
                 await page.waitForTimeout(2000);
             }
-            // 总是先去登录页
             await page.goto('https://dashboard.katabump.com/auth/login');
             await page.waitForTimeout(2000);
             if (page.url().includes('dashboard')) {
-                // 如果登出没成功，再次登出
                 await page.goto('https://dashboard.katabump.com/auth/logout');
                 await page.waitForTimeout(2000);
                 await page.goto('https://dashboard.katabump.com/auth/login');
+                await page.waitForTimeout(2000);
             }
 
-            console.log('正在输入凭据...');
-            try {
-                const emailInput = page.getByRole('textbox', { name: 'Email' });
-                await emailInput.waitFor({ state: 'visible', timeout: 5000 });
-                await emailInput.fill(user.username);
-                const pwdInput = page.getByRole('textbox', { name: 'Password' });
-                await pwdInput.fill(user.password);
-                await page.waitForTimeout(500);
+            // --- 登录逻辑 (带 3 次重试) ---
+            let loginSuccess = false;
+            for (let loginAttempt = 1; loginAttempt <= 3; loginAttempt++) {
+                console.log(`\n[登录尝试 ${loginAttempt}/3] 正在输入凭据...`);
+                try {
+                    if (loginAttempt > 1) {
+                        await page.goto('https://dashboard.katabump.com/auth/login');
+                        await page.waitForTimeout(2000);
+                    }
 
-                // --- Cloudflare Turnstile Bypass for Login ---
-                console.log('   >> 正在登录前检查 Turnstile (使用 CDP 绕过)...');
-                let cdpClickResult = false;
-                for (let findAttempt = 0; findAttempt < 15; findAttempt++) {
-                    cdpClickResult = await attemptTurnstileCdp(page);
-                    if (cdpClickResult) break;
-                    await page.waitForTimeout(1000);
-                }
+                    const emailInput = page.getByRole('textbox', { name: 'Email' });
+                    await emailInput.waitFor({ state: 'visible', timeout: 5000 });
+                    await emailInput.fill(user.username);
+                    const pwdInput = page.getByRole('textbox', { name: 'Password' });
+                    await pwdInput.fill(user.password);
+                    await page.waitForTimeout(800);
 
-                if (cdpClickResult) {
-                    console.log('   >> 登录 CDP 点击生效。正在等待最多 10秒 Cloudflare 成功标志...');
-                    for (let waitSec = 0; waitSec < 10; waitSec++) {
-                        const frames = page.frames();
-                        let isSuccess = false;
-                        for (const f of frames) {
-                            if (f.url().includes('cloudflare')) {
-                                try {
-                                    if (await f.getByText('Success!', { exact: false }).isVisible({ timeout: 500 })) {
-                                        isSuccess = true;
-                                        break;
-                                    }
-                                } catch (e) { }
-                            }
-                        }
-                        if (isSuccess) {
-                            console.log('   >> 登录前 Turnstile 验证成功。');
-                            break;
-                        }
+                    // --- Cloudflare Turnstile Bypass for Login ---
+                    console.log('   >> 正在登录前检查 Turnstile (使用 CDP 绕过)...');
+                    let cdpClickResult = false;
+                    for (let findAttempt = 0; findAttempt < 15; findAttempt++) {
+                        cdpClickResult = await attemptTurnstileCdp(page);
+                        if (cdpClickResult) break;
                         await page.waitForTimeout(1000);
                     }
-                } else {
-                    console.log('   >> 登录前未检测到或未点击 Turnstile，继续操作...');
-                }
-                // --------------------------------------------
 
-                await page.getByRole('button', { name: 'Login', exact: true }).click();
-
-                // User Request: Check for incorrect password
-                try {
-                    const errorMsg = page.getByText('Incorrect password or no account');
-                    if (await errorMsg.isVisible({ timeout: 3000 })) {
-                        console.error(`   >> ❌ 登录失败: 用户 ${user.username} 账号或密码错误`);
-                        const failShotPath = path.join(photoDir, `${safeUsername}.png`);
-                        try { await page.screenshot({ path: failShotPath, fullPage: true }); } catch (e) { }
-
-                        await sendTelegramMessage(`❌ *登录失败*\n用户: ${user.username}\n原因: 账号或密码错误`, failShotPath);
-
-                        continue;
-                    }
-                } catch (e) { }
-
-            } catch (e) {
-                console.log('登录错误:', e.message);
-            }
-
-            console.log('正在寻找 "See" 链接...');
-            try {
-                await page.getByRole('link', { name: 'See' }).first().waitFor({ timeout: 15000 });
-                await page.waitForTimeout(1000);
-                await page.getByRole('link', { name: 'See' }).first().click();
-            } catch (e) {
-                console.log('未找到 "See" 按钮。');
-                hasFailed = true; // 标记有失败
-                //continue;
-            }
-
-            // --- Renew 逻辑 ---
-            let renewSuccess = false;
-            // 2. 一个扁平化的主循环：尝试 Renew 整个流程 (最多 20 次)
-            for (let attempt = 1; attempt <= 20; attempt++) {
-                let hasCaptchaError = false;
-
-                // 1. 如果是重试 (attempt > 1)，说明之前失败了或者刚刷新完页面
-                // 我们直接开始寻找 Renew 按钮
-                console.log(`\n[尝试 ${attempt}/20] 正在寻找 Renew 按钮...`);
-
-                const renewBtn = page.getByRole('button', { name: 'Renew', exact: true }).first();
-                try {
-                    // 稍微等待一下，防止页面刚刷新还没渲染出来
-                    await renewBtn.waitFor({ state: 'visible', timeout: 5000 });
-                } catch (e) { }
-
-                if (await renewBtn.isVisible()) {
-                    await renewBtn.click();
-                    console.log('Renew 按钮已点击。等待模态框...');
-
-                    const modal = page.locator('#renew-modal');
-                    try { await modal.waitFor({ state: 'visible', timeout: 5000 }); } catch (e) {
-                        console.log('模态框未出现？重试中...');
-                        continue;
-                    }
-
-                    // 准备点击模态框中的确认 Renew 按钮
-                    const confirmBtn = modal.getByRole('button', { name: 'Renew' });
-                    try {
-                        await confirmBtn.waitFor({ state: 'visible', timeout: 3000 });
-                    } catch (e) { }
-
-                    if (await confirmBtn.isVisible()) {
-                        console.log('   >> 直接点击模态框中的 Renew 确认按钮...');
-                        await confirmBtn.click();
-
-                        try {
-                            const startVerifyTime = Date.now();
-                            while (Date.now() - startVerifyTime < 5000) {
-                                // 检查 URL 或页面中的未到期提示 (如: You can't renew your server yet...)
-                                const currentUrl = page.url();
-                                const notTimeLoc = page.getByText("You can't renew your server yet");
-                                const isNotTime = currentUrl.includes('renew-error') || await notTimeLoc.isVisible().catch(() => false);
-
-                                if (isNotTime) {
-                                    let dateStr = 'Unknown Date';
-
-                                    // 1. 尝试从页面红色警告框获取文本
+                    let isTurnstileSuccess = false;
+                    if (cdpClickResult) {
+                        console.log('   >> 登录 CDP 点击生效。等待最多 15 秒 Cloudflare 成功标志...');
+                        for (let waitSec = 0; waitSec < 15; waitSec++) {
+                            const frames = page.frames();
+                            for (const f of frames) {
+                                if (f.url().includes('cloudflare')) {
                                     try {
-                                        if (await notTimeLoc.first().isVisible({ timeout: 1000 })) {
-                                            const text = await notTimeLoc.first().innerText();
-                                            const match = text.match(/as of\s+([^\(\n\r]+)/i);
-                                            if (match) dateStr = match[1].trim();
+                                        if (await f.getByText('Success!', { exact: false }).isVisible({ timeout: 500 })) {
+                                            isTurnstileSuccess = true;
+                                            break;
                                         }
                                     } catch (e) { }
-
-                                    // 2. 如果页面没提取到，从 URL 参数提取 (把 + 转为空格)
-                                    if (dateStr === 'Unknown Date' && currentUrl.includes('renew-error')) {
-                                        try {
-                                            const rawUrlText = currentUrl.replace(/\+/g, ' ');
-                                            const decodedUrl = decodeURIComponent(rawUrlText);
-                                            const matchUrl = decodedUrl.match(/as of\s+([^\(\n\r&]+)/i);
-                                            if (matchUrl) dateStr = matchUrl[1].trim();
-                                        } catch (e) { }
-                                    }
-
-                                    console.log(`   >> ⏳ 暂无法续期。下次可用时间: ${dateStr}`);
-
-                                    // 截图证明
-                                    const fs = require('fs');
-                                    const path = require('path');
-                                    const photoDir = path.join(process.cwd(), 'screenshots');
-                                    if (!fs.existsSync(photoDir)) fs.mkdirSync(photoDir, { recursive: true });
-                                    const safeUser = user.username.replace(/[^a-z0-9]/gi, '_');
-                                    const skipShotPath = path.join(photoDir, `${safeUser}_skip.png`);
-                                    try { await page.screenshot({ path: skipShotPath, fullPage: true }); } catch (e) { }
-
-                                    await sendTelegramMessage(`⏳ *暂无法续期 (跳过)*\n用户: ${user.username}\n原因: 还没到时间\n下次可用: ${dateStr}`, skipShotPath);
-
-                                    renewSuccess = true; // 标记完成，跳出重试
-                                    try {
-                                        const closeBtn = modal.getByRole('button', { name: 'Close' });
-                                        if (await closeBtn.isVisible()) await closeBtn.click();
-                                    } catch (e) { }
-                                    break;
                                 }
-
-                                // 检查是否有验证码错误提示
-                                if (await page.getByText('Please complete the captcha to continue').isVisible().catch(() => false)) {
-                                    console.log('   >> ⚠️ 检测到错误: "Please complete the captcha". 需要进行 Turnstile 验证.');
-                                    hasCaptchaError = true;
-                                    break;
-                                }
-
-                                await page.waitForTimeout(300);
                             }
-                        } catch (e) { }
-
-                        if (renewSuccess) break; // 还没到时间，直接结束当前用户
-
-                        if (hasCaptchaError) {
-                            console.log('   >> 尝试通过 Turnstile CDP 绕过验证码...');
-                            for (let findAttempt = 0; findAttempt < 10; findAttempt++) {
-                                const ok = await attemptTurnstileCdp(page);
-                                if (ok) {
-                                    await page.waitForTimeout(3000);
-                                    await confirmBtn.click();
-                                    break;
-                                }
-                                await page.waitForTimeout(1000);
+                            if (isTurnstileSuccess) {
+                                console.log('   >> 登录前 Turnstile 验证成功。');
+                                break;
                             }
-                            console.log('   >> 刷新页面重试...');
-                            await page.reload();
-                            await page.waitForTimeout(3000);
-                            continue;
-                        }
-
-                        // F. 检查成功 (模态框消失)
-                        await page.waitForTimeout(2000);
-                        if (!await modal.isVisible()) {
-                            console.log('   >> ✅ Modal closed. Renew successful!');
-
-                            // 截图成功状态
-                            const fs = require('fs');
-                            const path = require('path');
-                            const photoDir = path.join(process.cwd(), 'screenshots');
-                            if (!fs.existsSync(photoDir)) fs.mkdirSync(photoDir, { recursive: true });
-                            const safeUser = user.username.replace(/[^a-z0-9]/gi, '_');
-                            const successShotPath = path.join(photoDir, `${safeUser}_success.png`);
-                            try { await page.screenshot({ path: successShotPath, fullPage: true }); } catch (e) { }
-
-                            await sendTelegramMessage(`✅ *续期成功*\n用户: ${user.username}\n状态: 服务器已成功续期！`, successShotPath);
-                            renewSuccess = true;
-                            break;
-                        } else {
-                            console.log('   >> 模态框仍打开但无错误？重试循环...');
-                            await page.reload();
-                            await page.waitForTimeout(3000);
-                            continue;
+                            await page.waitForTimeout(1000);
                         }
                     } else {
-                        console.log('   >> 未找到模态框内的验证按钮？刷新中...');
-                        await page.reload();
-                        await page.waitForTimeout(3000);
+                        console.log('   >> 登录前未检测到或未点击 Turnstile，尝试直接登录...');
+                    }
+
+                    // 检测到验证码但没通过，直接刷新重试
+                    if (cdpClickResult && !isTurnstileSuccess) {
+                        console.log('   >> ⚠️ Turnstile 未通过，准备刷新重试登录...');
                         continue;
                     }
 
-                } else {
-                    console.log('未找到 Renew 按钮 (服务器可能已续期或页面加载错误)。');
-                    break;
+                    await page.getByRole('button', { name: 'Login', exact: true }).click();
+                    await page.waitForTimeout(3000);
+
+                    // 检查是否提示验证码未完成
+                    if (await page.getByText('Please complete captcha').isVisible().catch(() => false)) {
+                        console.log('   >> ⚠️ 页面提示 Please complete captcha，重试登录...');
+                        continue;
+                    }
+
+                    // 检查密码错误
+                    if (await page.getByText('Incorrect password or no account').isVisible().catch(() => false)) {
+                        console.error(`   >> ❌ 登录失败: 账号或密码错误`);
+                        const failShotPath = path.join(photoDir, `${safeUser}_login_fail.png`);
+                        try { await page.screenshot({ path: failShotPath, fullPage: true }); } catch (e) { }
+                        await sendTelegramMessage(`❌ *登录失败*\n用户: ${user.username}\n原因: 账号或密码错误`, failShotPath);
+                        hasFailed = true;
+                        break;
+                    }
+
+                    // 确认已经离开登录页
+                    if (!page.url().includes('/auth/login')) {
+                        loginSuccess = true;
+                        console.log('   >> ✅ 登录成功！');
+                        break;
+                    }
+                } catch (e) {
+                    console.log('登录过程异常:', e.message);
+                }
+            }
+
+            if (!loginSuccess) {
+                console.log('❌ 多次尝试登录均失败，跳过后续 Renew 步骤。');
+                hasFailed = true;
+            } else {
+                // --- 寻找 "See" 链接 ---
+                let foundSee = false;
+                console.log('正在寻找 "See" 链接...');
+                try {
+                    await page.getByRole('link', { name: 'See' }).first().waitFor({ timeout: 15000 });
+                    await page.waitForTimeout(1000);
+                    await page.getByRole('link', { name: 'See' }).first().click();
+                    foundSee = true;
+                } catch (e) {
+                    console.log('未找到 "See" 按钮。');
+                    hasFailed = true;
+                }
+
+                // --- Renew 逻辑 ---
+                if (foundSee) {
+                    let renewSuccess = false;
+                    for (let attempt = 1; attempt <= 20; attempt++) {
+                        let hasCaptchaError = false;
+                        console.log(`\n[尝试 ${attempt}/20] 正在寻找 Renew 按钮...`);
+
+                        const renewBtn = page.getByRole('button', { name: 'Renew', exact: true }).first();
+                        try {
+                            await renewBtn.waitFor({ state: 'visible', timeout: 5000 });
+                        } catch (e) { }
+
+                        if (await renewBtn.isVisible()) {
+                            await renewBtn.click();
+                            console.log('Renew 按钮已点击。等待模态框...');
+
+                            const modal = page.locator('#renew-modal');
+                            try { await modal.waitFor({ state: 'visible', timeout: 5000 }); } catch (e) {
+                                console.log('模态框未出现？重试中...');
+                                continue;
+                            }
+
+                            const confirmBtn = modal.getByRole('button', { name: 'Renew' });
+                            try {
+                                await confirmBtn.waitFor({ state: 'visible', timeout: 3000 });
+                            } catch (e) { }
+
+                            if (await confirmBtn.isVisible()) {
+                                console.log('   >> 直接点击模态框中的 Renew 确认按钮...');
+                                await confirmBtn.click();
+
+                                try {
+                                    const startVerifyTime = Date.now();
+                                    while (Date.now() - startVerifyTime < 5000) {
+                                        const currentUrl = page.url();
+                                        const notTimeLoc = page.getByText("You can't renew your server yet");
+                                        const isNotTime = currentUrl.includes('renew-error') || await notTimeLoc.isVisible().catch(() => false);
+
+                                        if (isNotTime) {
+                                            let dateStr = 'Unknown Date';
+
+                                            try {
+                                                if (await notTimeLoc.first().isVisible({ timeout: 1000 })) {
+                                                    const text = await notTimeLoc.first().innerText();
+                                                    const match = text.match(/as of\s+([^\(\n\r]+)/i);
+                                                    if (match) dateStr = match[1].trim();
+                                                }
+                                            } catch (e) { }
+
+                                            if (dateStr === 'Unknown Date' && currentUrl.includes('renew-error')) {
+                                                try {
+                                                    const rawUrlText = currentUrl.replace(/\+/g, ' ');
+                                                    const decodedUrl = decodeURIComponent(rawUrlText);
+                                                    const matchUrl = decodedUrl.match(/as of\s+([^\(\n\r&]+)/i);
+                                                    if (matchUrl) dateStr = matchUrl[1].trim();
+                                                } catch (e) { }
+                                            }
+
+                                            console.log(`   >> ⏳ 暂无法续期。下次可用时间: ${dateStr}`);
+
+                                            const skipShotPath = path.join(photoDir, `${safeUser}_skip.png`);
+                                            try { await page.screenshot({ path: skipShotPath, fullPage: true }); } catch (e) { }
+
+                                            await sendTelegramMessage(`⏳ *暂无法续期 (跳过)*\n用户: ${user.username}\n原因: 还没到时间\n下次可用: ${dateStr}`, skipShotPath);
+
+                                            renewSuccess = true;
+                                            try {
+                                                const closeBtn = modal.getByRole('button', { name: 'Close' });
+                                                if (await closeBtn.isVisible()) await closeBtn.click();
+                                            } catch (e) { }
+                                            break;
+                                        }
+
+                                        if (await page.getByText('Please complete the captcha to continue').isVisible().catch(() => false)) {
+                                            console.log('   >> ⚠️ 检测到错误: "Please complete the captcha". 需要进行 Turnstile 验证.');
+                                            hasCaptchaError = true;
+                                            break;
+                                        }
+
+                                        await page.waitForTimeout(300);
+                                    }
+                                } catch (e) { }
+
+                                if (renewSuccess) break;
+
+                                if (hasCaptchaError) {
+                                    console.log('   >> 尝试通过 Turnstile CDP 绕过验证码...');
+                                    for (let findAttempt = 0; findAttempt < 10; findAttempt++) {
+                                        const ok = await attemptTurnstileCdp(page);
+                                        if (ok) {
+                                            await page.waitForTimeout(3000);
+                                            await confirmBtn.click();
+                                            break;
+                                        }
+                                        await page.waitForTimeout(1000);
+                                    }
+                                    console.log('   >> 刷新页面重试...');
+                                    await page.reload();
+                                    await page.waitForTimeout(3000);
+                                    continue;
+                                }
+
+                                // 检查成功 (模态框消失)
+                                await page.waitForTimeout(2000);
+                                if (!await modal.isVisible()) {
+                                    console.log('   >> ✅ Modal closed. Renew successful!');
+
+                                    const successShotPath = path.join(photoDir, `${safeUser}_success.png`);
+                                    try { await page.screenshot({ path: successShotPath, fullPage: true }); } catch (e) { }
+
+                                    await sendTelegramMessage(`✅ *续期成功*\n用户: ${user.username}\n状态: 服务器已成功续期！`, successShotPath);
+                                    renewSuccess = true;
+                                    break;
+                                } else {
+                                    console.log('   >> 模态框仍打开但无错误？重试循环...');
+                                    await page.reload();
+                                    await page.waitForTimeout(3000);
+                                    continue;
+                                }
+                            } else {
+                                console.log('   >> 未找到模态框内的验证按钮？刷新中...');
+                                await page.reload();
+                                await page.waitForTimeout(3000);
+                                continue;
+                            }
+                        } else {
+                            console.log('未找到 Renew 按钮 (服务器可能已续期或页面加载错误)。');
+                            break;
+                        }
+                    }
+
+                    if (!renewSuccess) {
+                        hasFailed = true;
+                    }
                 }
             }
         } catch (err) {
             console.error(`Error processing user:`, err);
+            hasFailed = true;
         }
 
-        // Snapshot before handling next user
-        // In GitHub Actions, we save to 'screenshots' dir
-        const fs = require('fs');
-        const path = require('path');
-        const photoDir = path.join(process.cwd(), 'screenshots');
-        if (!fs.existsSync(photoDir)) fs.mkdirSync(photoDir, { recursive: true });
-        // 使用不包含账号信息的编号作为文件名 (避免公开 Artifact 暴露真实邮箱)
+        // 无论成功或失败，最终都保存一份不含敏感邮箱的编号截图用于 Artifact 排查
         const screenshotPath = path.join(photoDir, `user_${i + 1}.png`);
         try {
             await page.screenshot({ path: screenshotPath, fullPage: true });
@@ -618,5 +638,5 @@ async function attemptTurnstileCdp(page) {
 
     console.log('完成。');
     await browser.close();
-    process.exit(renewSuccess ? 0 : 1);;
+    process.exit(hasFailed ? 1 : 0);
 })();
